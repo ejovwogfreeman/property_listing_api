@@ -36,17 +36,7 @@ const server = http.createServer(app);
 // ------------------------
 // Socket.IO setup with JWT Handshake Authentication
 // ------------------------
-const io = new Server(server, {
-  cors: {
-    origin: [
-      "https://findahome.com.ng",
-      "https://admin.findahome.com.ng",
-      "http://localhost:3000",
-      "http://localhost:5173",
-    ],
-    credentials: true,
-  },
-});
+const io = new Server(server, { cors: { origin: "*" } });
 
 global.io = io;
 global.onlineUsers = new Map();
