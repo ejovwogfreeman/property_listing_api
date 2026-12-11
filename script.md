@@ -1,366 +1,194 @@
-# 1. Feedback: only admins can read it
+# 1. Withdrawal PIN: the code email can't be found
 
-The frontend now sends feedback from the buyer's profile (`POST /feedback`) and lists the buyer's own past feedback (`GET /feedback/my`). Both already work. Four things in the feedback API need fixing.
+The withdrawal PIN is in (commit bd72888) and every file matches what was sent, thanks. One thing stops it working on the server:
 
-## What's wrong
+- The email template was saved as `html_mails/withdrawalPin.html` (capital **P**).
+- `controllers/withdrawalPin.js` loads `withdrawalpin.html` (all lowercase).
 
-- **Agents can read everyone's feedback.** `GET /feedback` uses `authorize("admin", "agent")`, and `GET /feedback/:id` lets any agent open any item. Buyers use feedback to complain about agents, so an agent could read complaints about themselves and other agents, along with the buyers' names.
-- **The sender's email isn't saved.** The model has an `email` field, but `submitFeedback` never fills it. The email to the team has it, but the database record doesn't.
-- **No length limit and no trimming.** Any size of text is accepted and saved.
-- **Older items without a user crash update and delete.** `feedbackItem.user.toString()` throws when `user` is empty (the model allows that).
+On Windows these count as the same file, but the server (Linux) treats file names as case-sensitive. So `POST /api/user/withdrawal-pin/send-code` fails to find the template, the email isn't sent, and agents can't set a PIN.
 
 ## What changes
 
-- `routes/feedback.js`: `GET /feedback` is admins only.
-- `controllers/feedback.js`:
-  - `getAllFeedback` and `getFeedbackById`: admins, or (for one item) the person who sent it. Agents no longer have special access.
-  - `submitFeedback`: trims both fields, rejects feedback over 2000 characters (topic over 100), and saves the sender's `email`.
-  - `updateFeedback` / `deleteFeedback`: use the same owner check, which doesn't crash when `user` is empty, and apply the same trimming and limits on update.
-
-No model change and no migration. The responses keep the same shape.
+`controllers/withdrawalPin.js`, one line: the template name is now `"withdrawalPin.html"`, matching the file. Nothing else changes, and the template file stays as it is.
 
 ## How to test
 
-1. As a buyer, send feedback from Profile → Send feedback. It saves, the team email arrives, and the saved record now has `email`.
-2. As an agent, call `GET /api/feedback`: it returns **403**. `GET /api/feedback/<someone else's id>` also returns **403**.
-3. As an admin, `GET /api/feedback` still returns everything.
-4. Send feedback longer than 2000 characters: it returns **400** with "Please keep your feedback under 2000 characters."
+1. As an agent, `POST /api/user/withdrawal-pin/send-code`: **200**, and the code email arrives.
+2. Then run the rest of the earlier test list (set the PIN, wrong PIN tries, the lock, a withdrawal with the right PIN).
 
-Both files below are complete replacements, built from commit 446fbd5.
+The file below is a complete replacement built from commit bd72888.
 
-## routes/feedback.js
+## controllers/withdrawalPin.js
 
 ```js
-const express = require("express");
-const router = express.Router();
-const {
-  submitFeedback,
-  getAllFeedback,
-  getMyFeedback,
-  getFeedbackById,
-  updateFeedback,
-  deleteFeedback,
-} = require("../controllers/feedback");
-const { protect, authorize } = require("../middlewares/auth"); // middleware to get req.user from JWT
-
-// POST: Submit feedback (Authenticated users/agents)
-router.post("/", protect, submitFeedback);
-
-// GET: Get all feedback (Admins only — feedback can be about agents, so
-// agents must not read it)
-router.get("/", protect, authorize("admin"), getAllFeedback);
-
-// GET: Get logged-in user's feedback
-router.get("/my", protect, getMyFeedback);
-
-// GET feedback by ID (the person who sent it, or an admin)
-router.get("/:id", protect, getFeedbackById);
-
-// PUT: Update feedback by ID (Owner or Admin)
-router.put("/:id", protect, updateFeedback);
-
-// DELETE: Delete feedback by ID (Owner or Admin)
-router.delete("/:id", protect, deleteFeedback);
-
-module.exports = router;
-```
-
-## controllers/feedback.js
-
-```js
-const Feedback = require("../models/feedback");
+const bcrypt = require("bcryptjs");
+const User = require("../models/user");
+const Notification = require("../models/notification");
 const Email = require("../middlewares/email");
+const generateCode = require("../middlewares/generateCode");
 
-// limits on what one feedback message can hold
-const MAX_ABOUT = 100;
-const MAX_FEEDBACK = 2000;
+// how long an emailed code works, how soon another can be sent, and how many
+// wrong tries a code gets before a new one is needed
+const CODE_MINUTES = 10;
+const RESEND_SECONDS = 60;
+const MAX_CODE_ATTEMPTS = 5;
 
-// true when this user sent the feedback (older items may have no user)
-const isSender = (item, user) =>
-  !!item.user &&
-  (item.user._id || item.user).toString() === user._id.toString();
+// PINs anyone would try first: one digit four times, or a straight run
+const isWeakPin = (pin) =>
+  /^(\d)\1{3}$/.test(pin) ||
+  "0123456789".includes(pin) ||
+  "9876543210".includes(pin);
 
 /**
- * @desc Submit feedback (requires authentication) and forward to site admin email
+ * @desc Email the agent a 6-digit code to set (or reset) their withdrawal PIN.
+ * The same code is used the first time and when they've forgotten it, so
+ * someone using an agent's open session can't set or change the PIN without
+ * also having their email.
  */
-const submitFeedback = async (req, res) => {
+const sendWithdrawalPinCode = async (req, res) => {
   try {
-    const about = String(req.body.about || "").trim();
-    const feedback = String(req.body.feedback || "").trim();
+    const user = await User.findById(req.user._id).select("+pinCodeSentAt");
+    if (!user) {
+      return res
+        .status(404)
+        .json({ success: false, message: "User not found" });
+    }
 
-    if (!about || !feedback) {
-      return res.status(400).json({
+    if (
+      user.pinCodeSentAt &&
+      Date.now() - new Date(user.pinCodeSentAt).getTime() <
+        RESEND_SECONDS * 1000
+    ) {
+      return res.status(429).json({
         success: false,
-        message: "Please provide both 'about' and 'feedback' fields.",
+        message: "Please wait a minute before asking for another code.",
       });
     }
 
-    if (about.length > MAX_ABOUT || feedback.length > MAX_FEEDBACK) {
-      return res.status(400).json({
-        success: false,
-        message: `Please keep your feedback under ${MAX_FEEDBACK} characters.`,
-      });
-    }
-
-    if (!req.user || !req.user._id) {
-      return res.status(401).json({
-        success: false,
-        message: "Unauthorized. Please log in to submit feedback.",
-      });
-    }
-
-    const userId = req.user._id;
-    const submitterName = req.user.name;
-    const submitterEmail = req.user.email;
-
-    // Save to database
-    const newFeedback = await Feedback.create({
-      user: userId,
-      name: submitterName,
-      email: submitterEmail,
-      about,
-      feedback,
-    });
-
-    // Forward to site admin email
-    try {
-      const siteAdminEmail =
-        process.env.ADMIN_EMAIL ||
-        process.env.SUPPORT_EMAIL ||
-        "ejovwogfreeman007@gmail.com";
-
-      await Email(
-        siteAdminEmail,
-        `New Website Feedback: ${about}`,
-        "feedback.html",
-        {
-          NAME: submitterName,
-          EMAIL: submitterEmail,
-          ABOUT: about,
-          FEEDBACK: feedback,
+    const code = generateCode();
+    await User.updateOne(
+      { _id: user._id },
+      {
+        $set: {
+          pinCode: await bcrypt.hash(code, 10),
+          pinCodeExpires: new Date(Date.now() + CODE_MINUTES * 60000),
+          pinCodeSentAt: new Date(),
+          pinCodeAttempts: 0,
         },
-      );
-    } catch (mailErr) {
-      console.error("Failed to forward feedback email to site admin:", mailErr);
-    }
-
-    return res.status(201).json({
-      success: true,
-      message: "Feedback submitted successfully. Thank you!",
-      data: newFeedback,
-    });
-  } catch (err) {
-    console.error("submitFeedback error:", err);
-    return res.status(500).json({
-      success: false,
-      message: "Server error",
-      error: err.message,
-    });
-  }
-};
-
-/**
- * @desc Get all feedback (Admin only)
- */
-const getAllFeedback = async (req, res) => {
-  try {
-    if (req.user.role !== "admin") {
-      return res.status(403).json({
-        success: false,
-        message: "Access denied. Only admins can view all feedback.",
-      });
-    }
-
-    const feedbacks = await Feedback.find()
-      .sort({ createdAt: -1 })
-      .populate("user", "name email role profilePicture");
-
-    return res.status(200).json({
-      success: true,
-      total: feedbacks.length,
-      data: feedbacks,
-    });
-  } catch (err) {
-    console.error("getAllFeedback error:", err);
-    return res
-      .status(500)
-      .json({ success: false, message: "Server error", error: err.message });
-  }
-};
-
-/**
- * @desc Get logged-in user's feedback history
- */
-const getMyFeedback = async (req, res) => {
-  try {
-    const feedbacks = await Feedback.find({ user: req.user._id }).sort({
-      createdAt: -1,
-    });
-
-    return res.status(200).json({
-      success: true,
-      total: feedbacks.length,
-      data: feedbacks,
-    });
-  } catch (err) {
-    console.error("getMyFeedback error:", err);
-    return res
-      .status(500)
-      .json({ success: false, message: "Server error", error: err.message });
-  }
-};
-
-/**
- * @desc Get a single feedback item by ID (Owner or Admin access)
- */
-const getFeedbackById = async (req, res) => {
-  try {
-    const { id } = req.params;
-
-    const feedbackItem = await Feedback.findById(id).populate(
-      "user",
-      "name email role profilePicture",
+      },
     );
 
-    if (!feedbackItem) {
-      return res.status(404).json({
-        success: false,
-        message: "Feedback not found",
-      });
-    }
+    await Email(user.email, "Your withdrawal PIN code", "withdrawalPin.html", {
+      NAME: user.name || user.email,
+      CODE: code,
+      MINUTES: CODE_MINUTES,
+    });
 
-    // Check authorization: Must be the creator or an admin
-    if (!isSender(feedbackItem, req.user) && req.user.role !== "admin") {
-      return res.status(403).json({
-        success: false,
-        message: "Not authorized to view this feedback",
-      });
-    }
-
-    return res.status(200).json({
+    return res.json({
       success: true,
-      data: feedbackItem,
+      message: `We've sent a 6-digit code to ${user.email}. It works for ${CODE_MINUTES} minutes.`,
     });
   } catch (err) {
-    console.error("getFeedbackById error:", err);
+    console.error("sendWithdrawalPinCode error:", err);
+    return res
+      .status(500)
+      .json({ success: false, message: "Couldn't send the code. Try again." });
+  }
+};
 
-    // Handle invalid MongoDB ObjectId format safely
-    if (err.kind === "ObjectId") {
+/**
+ * @desc Set or reset the withdrawal PIN with the emailed code.
+ * Body: { code: "123456", pin: "4826" }
+ * Refusals carry a `code`: CODE_EXPIRED, CODE_INCORRECT, PIN_INVALID, PIN_WEAK.
+ */
+const setWithdrawalPin = async (req, res) => {
+  try {
+    const code = String(req.body.code ?? "").trim();
+    const pin = String(req.body.pin ?? "").trim();
+
+    if (!/^\d{4}$/.test(pin)) {
       return res.status(400).json({
         success: false,
-        message: "Invalid feedback ID format",
+        code: "PIN_INVALID",
+        message: "Your PIN must be exactly 4 digits.",
+      });
+    }
+    if (isWeakPin(pin)) {
+      return res.status(400).json({
+        success: false,
+        code: "PIN_WEAK",
+        message: "That PIN is too easy to guess. Avoid 1111 or 1234.",
       });
     }
 
-    return res.status(500).json({
-      success: false,
-      message: "Server error",
-      error: err.message,
-    });
-  }
-};
-
-/**
- * @desc Update feedback (Owner can update their own feedback, or Admin)
- */
-const updateFeedback = async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { about, feedback } = req.body;
-
-    const feedbackItem = await Feedback.findById(id);
-    if (!feedbackItem) {
+    const user = await User.findById(req.user._id).select(
+      "+withdrawalPin +pinCode +pinCodeExpires +pinCodeAttempts",
+    );
+    if (!user) {
       return res
         .status(404)
-        .json({ success: false, message: "Feedback not found" });
+        .json({ success: false, message: "User not found" });
     }
 
-    // Check authorization: Must be the creator of the feedback or an admin
-    // (older items with no user can only be changed by an admin)
-    if (!isSender(feedbackItem, req.user) && req.user.role !== "admin") {
-      return res.status(403).json({
+    const expired =
+      !user.pinCode ||
+      !user.pinCodeExpires ||
+      user.pinCodeExpires < new Date() ||
+      (user.pinCodeAttempts || 0) >= MAX_CODE_ATTEMPTS;
+    if (expired) {
+      return res.status(400).json({
         success: false,
-        message: "Not authorized to update this feedback",
+        code: "CODE_EXPIRED",
+        message: "This code has expired. Ask for a new one.",
       });
     }
 
-    if (about !== undefined) {
-      const next = String(about).trim();
-      if (!next || next.length > MAX_ABOUT) {
-        return res
-          .status(400)
-          .json({ success: false, message: "Please choose a topic." });
-      }
-      feedbackItem.about = next;
-    }
-    if (feedback !== undefined) {
-      const next = String(feedback).trim();
-      if (!next || next.length > MAX_FEEDBACK) {
-        return res.status(400).json({
-          success: false,
-          message: `Please keep your feedback under ${MAX_FEEDBACK} characters.`,
-        });
-      }
-      feedbackItem.feedback = next;
-    }
-
-    await feedbackItem.save();
-
-    return res.status(200).json({
-      success: true,
-      message: "Feedback updated successfully",
-      data: feedbackItem,
-    });
-  } catch (err) {
-    console.error("updateFeedback error:", err);
-    return res
-      .status(500)
-      .json({ success: false, message: "Server error", error: err.message });
-  }
-};
-
-/**
- * @desc Delete feedback (Owner or Admin)
- */
-const deleteFeedback = async (req, res) => {
-  try {
-    const { id } = req.params;
-
-    const feedbackItem = await Feedback.findById(id);
-    if (!feedbackItem) {
-      return res
-        .status(404)
-        .json({ success: false, message: "Feedback not found" });
-    }
-
-    // Check authorization: Must be owner or admin
-    if (!isSender(feedbackItem, req.user) && req.user.role !== "admin") {
-      return res.status(403).json({
+    const codeOk =
+      /^\d{6}$/.test(code) && (await bcrypt.compare(code, user.pinCode));
+    if (!codeOk) {
+      await User.updateOne({ _id: user._id }, { $inc: { pinCodeAttempts: 1 } });
+      return res.status(400).json({
         success: false,
-        message: "Not authorized to delete this feedback",
+        code: "CODE_INCORRECT",
+        message: "That code isn't right. Check your email and try again.",
       });
     }
 
-    await feedbackItem.deleteOne();
+    const isChange = !!user.withdrawalPin;
+    await User.updateOne(
+      { _id: user._id },
+      {
+        $set: {
+          withdrawalPin: await bcrypt.hash(pin, 10),
+          withdrawalPinSet: true,
+          // a new PIN lifts any lock from wrong tries
+          pinAttempts: 0,
+          pinLockedUntil: null,
+          // a code works once
+          pinCode: null,
+          pinCodeExpires: null,
+          pinCodeAttempts: 0,
+        },
+      },
+    );
 
-    return res.status(200).json({
+    await Notification.create({
+      user: user._id,
+      title: isChange ? "Withdrawal PIN changed" : "Withdrawal PIN set",
+      message: isChange
+        ? "Your withdrawal PIN was changed. If this wasn't you, reset it now and contact support."
+        : "Your withdrawal PIN is set. You'll be asked for it on every withdrawal.",
+    });
+
+    return res.json({
       success: true,
-      message: "Feedback deleted successfully",
+      message: isChange ? "Your PIN has been changed." : "Your PIN is set.",
     });
   } catch (err) {
-    console.error("deleteFeedback error:", err);
-    return res
-      .status(500)
-      .json({ success: false, message: "Server error", error: err.message });
+    console.error("setWithdrawalPin error:", err);
+    return res.status(500).json({ success: false, message: "Server error" });
   }
 };
 
-module.exports = {
-  submitFeedback,
-  getAllFeedback,
-  getMyFeedback,
-  getFeedbackById,
-  updateFeedback,
-  deleteFeedback,
-};
+module.exports = { sendWithdrawalPinCode, setWithdrawalPin };
 ```
